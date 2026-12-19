@@ -15,6 +15,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -55,6 +57,15 @@ func Lock(stateDir string) (func(), error) {
 }
 
 func Open(root string, write bool) (*sql.Conn, func(), error) {
+	for _, name := range []string{"state_5.sqlite", "thread_history_1.sqlite"} {
+		info, err := os.Lstat(filepath.Join(root, name))
+		if err != nil {
+			return nil, nil, err
+		}
+		if !info.Mode().IsRegular() {
+			return nil, nil, fmt.Errorf("unsafe database: %s", name)
+		}
+	}
 	mode := "ro"
 	if write {
 		mode = "rw"
@@ -91,17 +102,32 @@ var tables = map[string]struct{ keys, cols []string }{
 	"h.thread_history_projection_state": {[]string{"thread_id"}, []string{"next_rollout_byte_offset", "items_revision_byte_offset"}},
 }
 
-func valuesEqual(a, b []any) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if fmt.Sprint(a[i]) != fmt.Sprint(b[i]) || (a[i] == nil) != (b[i] == nil) {
-			return false
+func valuesEqual(a, b []any) bool { return reflect.DeepEqual(a, b) }
+func normalizeRows(rs []history.Row) error {
+	for i := range rs {
+		for _, values := range [][]any{rs[i].Keys, rs[i].Before, rs[i].After} {
+			for k, v := range values {
+				if n, ok := v.(json.Number); ok {
+					if strings.ContainsAny(string(n), ".eE") {
+						f, err := strconv.ParseFloat(string(n), 64)
+						if err != nil {
+							return err
+						}
+						values[k] = f
+					} else {
+						n, err := n.Int64()
+						if err != nil {
+							return err
+						}
+						values[k] = n
+					}
+				}
+			}
 		}
 	}
-	return true
+	return nil
 }
+
 func rows(db *sql.Conn, rs []history.Row, reverse bool) error {
 	for _, r := range rs {
 		spec, ok := tables[r.Table]
@@ -244,7 +270,24 @@ func Recover(root, stateDir string, db *sql.Conn) error {
 	} else if !os.IsNotExist(e) {
 		return e
 	}
+	stateInfo, stateErr := os.Lstat(filepath.Join(stateDir, "state.json"))
+	if stateErr != nil && !os.IsNotExist(stateErr) {
+		return stateErr
+	}
+	if stateErr == nil && !stateInfo.Mode().IsRegular() {
+		return errors.New("unsafe state.json")
+	}
 	pending := filepath.Join(stateDir, pendingName)
+	pendingInfo, e := os.Lstat(pending)
+	if os.IsNotExist(e) {
+		return nil
+	}
+	if e != nil {
+		return e
+	}
+	if !pendingInfo.Mode().IsRegular() {
+		return errors.New("unsafe recovery journal")
+	}
 	data, e := os.ReadFile(pending)
 	if os.IsNotExist(e) {
 		return nil
@@ -261,13 +304,46 @@ func Recover(root, stateDir string, db *sql.Conn) error {
 	if e = dec.Decode(&j); e != nil {
 		return e
 	}
+	if e = normalizeRows(j.Rows); e != nil {
+		return e
+	}
 	backups := filepath.Join(stateDir, "backups")
 	if !safePath(j.Dir, backups) || filepath.Dir(j.Dir) != backups {
 		return errors.New("invalid journal path")
 	}
+	info, e := os.Lstat(j.Dir)
+	if e != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("invalid journal directory")
+	}
+	seenPaths, seenIndexes := map[string]bool{}, map[int]bool{}
 	for _, f := range j.Files {
+		if seenPaths[f.Path] || seenIndexes[f.Index] {
+			return errors.New("duplicate journal entry")
+		}
+		seenPaths[f.Path], seenIndexes[f.Index] = true, true
 		if !allowedPath(f.Path, root, stateDir) || f.Index < 0 {
 			return errors.New("invalid journal file path")
+		}
+	}
+	// Validate every target and backup before restoring any file.
+	for _, f := range j.Files {
+		h, exists, err := current(f.Path)
+		if err != nil {
+			return err
+		}
+		if !((!exists && f.Absent) || (exists && ((!f.Absent && h == f.Before) || h == f.After))) {
+			return fmt.Errorf("concurrent edit during recovery: %s", f.Path)
+		}
+		if !f.Absent {
+			backup := filepath.Join(j.Dir, fmt.Sprint(f.Index))
+			info, err := os.Lstat(backup)
+			if err != nil || !info.Mode().IsRegular() {
+				return errors.New("invalid backup")
+			}
+			bh, err := hash(backup)
+			if err != nil || bh != f.Before {
+				return errors.New("damaged backup")
+			}
 		}
 	}
 	if e = rows(db, j.Rows, true); e != nil {
@@ -317,14 +393,22 @@ func Recover(root, stateDir string, db *sql.Conn) error {
 	return e
 }
 
+var availableSpace = func(path string) (uint64, error) {
+	var fs syscall.Statfs_t
+	if err := syscall.Statfs(path, &fs); err != nil {
+		return 0, err
+	}
+	return uint64(fs.Bavail) * uint64(fs.Bsize), nil
+}
+
 func Apply(root, stateDir string, db *sql.Conn, changes history.Changes, configBefore, configAfter, stateBefore, stateAfter []byte, guard func() error) (err error) {
 	if _, e := os.Lstat(filepath.Join(stateDir, pendingName)); e == nil {
 		return errors.New("pending switch requires recovery")
 	} else if !os.IsNotExist(e) {
 		return e
 	}
-	var fs syscall.Statfs_t
-	if err = syscall.Statfs(stateDir, &fs); err != nil {
+	available, err := availableSpace(stateDir)
+	if err != nil {
 		return err
 	}
 	required := uint64(32 << 20)
@@ -335,8 +419,15 @@ func Apply(root, stateDir string, db *sql.Conn, changes history.Changes, configB
 		}
 		required += uint64(s.Size()) * 3
 	}
-	if uint64(fs.Bavail)*uint64(fs.Bsize) < required {
+	if available < required {
 		return errors.New("insufficient space for switch backup")
+	}
+	rootAvailable, e := availableSpace(root)
+	if e != nil {
+		return e
+	}
+	if rootAvailable < required {
+		return errors.New("insufficient space for rollout replacement")
 	}
 	backups := filepath.Join(stateDir, "backups")
 	if err = os.MkdirAll(backups, 0700); err != nil {
@@ -344,6 +435,14 @@ func Apply(root, stateDir string, db *sql.Conn, changes history.Changes, configB
 	}
 	dir, e := os.MkdirTemp(backups, "switch-")
 	if e != nil {
+		return e
+	}
+	if e = syncDir(backups); e != nil {
+		os.Remove(dir)
+		return e
+	}
+	if e = syncDir(stateDir); e != nil {
+		os.Remove(dir)
 		return e
 	}
 	j := journal{Dir: dir, Rows: changes.Rows}
@@ -464,6 +563,9 @@ func Apply(root, stateDir string, db *sql.Conn, changes history.Changes, configB
 	if err = stage(filepath.Join(stateDir, "state.json"), stateBefore, stateAfter, false); err != nil {
 		return err
 	}
+	if err = saveJSON(filepath.Join(dir, "manifest.json"), j); err != nil {
+		return err
+	}
 	if err = syncDir(dir); err != nil {
 		return err
 	}
@@ -510,6 +612,14 @@ func Apply(root, stateDir string, db *sql.Conn, changes history.Changes, configB
 		return err
 	}
 	published = false
+	for _, f := range j.Files {
+		if e := os.Remove(filepath.Join(dir, fmt.Sprintf("%d.new", f.Index))); e != nil && !os.IsNotExist(e) {
+			return e
+		}
+	}
+	if err = syncDir(dir); err != nil {
+		return err
+	}
 	if err = syncDir(stateDir); err != nil {
 		return err
 	}
