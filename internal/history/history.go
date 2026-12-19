@@ -448,13 +448,7 @@ func Plan(root string, db *sql.Conn, provider, model string, models map[string]b
 		if _, e = delta(id); e != nil {
 			return out, e
 		}
-		found := false
-		for _, r := range files[id] {
-			if filepath.Clean(r.base) == filepath.Clean(t.path) {
-				found = true
-			}
-		}
-		if !found {
+		if !selected[filepath.Clean(t.path)] && !selected[filepath.Clean(t.path)+".zst"] {
 			return out, fmt.Errorf("unindexed rollout for %s", id)
 		}
 		var oldProvider, oldModel any

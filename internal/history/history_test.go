@@ -278,7 +278,7 @@ func TestPlanUsesSegmentOffsets(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := conn.ExecContext(context.Background(), `insert into threads values(?,?,?, ?,0,'cli',NULL,'hi')`, id, path, "x", "m"); err != nil {
+	if _, err := conn.ExecContext(context.Background(), `insert into threads values(?,?,?, ?,0,'cli',NULL,'hi')`, id, filepath.Join(dir, "rollout-"+id+"_"+cID+".jsonl"), "x", "m"); err != nil {
 		t.Fatal(err)
 	}
 	for _, segment := range []string{id, a, b, cID} {
@@ -290,8 +290,8 @@ func TestPlanUsesSegmentOffsets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.References != 1 {
-		t.Fatalf("references %d", got.References)
+	if got.References != 1 || got.Affected != 1 {
+		t.Fatalf("references %d, affected %d", got.References, got.Affected)
 	}
 	for _, f := range got.Files {
 		segmentC := filepath.Join(dir, "rollout-"+id+"_"+cID+".jsonl")
