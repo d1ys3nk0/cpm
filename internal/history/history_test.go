@@ -245,3 +245,67 @@ func TestPlanCompressedTransitiveLegacyAndEligibility(t *testing.T) {
 		t.Fatalf("unexpected JSON %s", b)
 	}
 }
+
+func TestPlanUsesSegmentOffsets(t *testing.T) {
+	root := t.TempDir()
+	id := "11111111-1111-1111-1111-111111111111"
+	a := "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+	b := "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+	cID := "cccccccc-cccc-cccc-cccc-cccccccccccc"
+	dir := filepath.Join(root, "sessions")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "rollout-"+id+".jsonl")
+	headers := map[string]string{path: `{"type":"session_meta","payload":{"id":"` + id + `","model_provider":"x"}}   ` + "\n"}
+	for _, x := range []struct {
+		id, parent string
+		padding    string
+	}{{a, id, "   "}, {b, a, ""}, {cID, b, ""}} {
+		headers[filepath.Join(dir, "rollout-"+id+"_"+x.id+".jsonl")] = `{"type":"session_meta","payload":{"id":"` + id + `","model_provider":"x","history_base":{"thread_id":"` + x.parent + `","end_byte_offset":100}}}` + x.padding + "\n"
+	}
+	for p, h := range headers {
+		if err := os.WriteFile(p, []byte(h), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db, _ := sql.Open("sqlite3", ":memory:")
+	defer db.Close()
+	conn, _ := db.Conn(context.Background())
+	defer conn.Close()
+	for _, q := range []string{`create table threads(id, rollout_path, model_provider, model, archived, source, attached_thread_parent_id, preview)`, `attach ':memory:' as h`, `create table h.thread_turns(thread_id,turn_id,rollout_byte_offset,rollout_end_byte_offset)`, `create table h.thread_history_projection_state(thread_id,next_rollout_byte_offset,items_revision_byte_offset)`} {
+		if _, err := conn.ExecContext(context.Background(), q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := conn.ExecContext(context.Background(), `insert into threads values(?,?,?, ?,0,'cli',NULL,'hi')`, id, path, "x", "m"); err != nil {
+		t.Fatal(err)
+	}
+	for _, segment := range []string{id, a, b, cID} {
+		if _, err := conn.ExecContext(context.Background(), `insert into h.thread_history_projection_state values(?,100,0)`, segment); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := Plan(root, conn, "xxxx", "m", map[string]bool{"m": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.References != 1 {
+		t.Fatalf("references %d", got.References)
+	}
+	for _, f := range got.Files {
+		segmentC := filepath.Join(dir, "rollout-"+id+"_"+cID+".jsonl")
+		if f.Path == segmentC && !strings.Contains(string(f.After), `"end_byte_offset":103`) {
+			t.Fatalf("continuation reference: %s", f.After)
+		}
+	}
+	shifted := map[string]int64{}
+	for _, r := range got.Rows {
+		if r.Table == "h.thread_history_projection_state" {
+			shifted[r.Keys[0].(string)] = r.After[0].(int64)
+		}
+	}
+	if len(shifted) != 2 || shifted[b] != 103 || shifted[cID] != 103 {
+		t.Fatalf("projection shifts: %+v", shifted)
+	}
+}

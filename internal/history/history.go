@@ -45,13 +45,14 @@ type thread struct {
 }
 type record struct {
 	base, path string
+	owner      string
 	line       []byte
 	obj        map[string]any
 	data       map[string]any
 	protected  bool
 }
 
-var filenameID = regexp.MustCompile(`([a-f0-9-]{36})(?:_[a-f0-9-]{36})?\.jsonl$`)
+var filenameID = regexp.MustCompile(`([a-f0-9-]{36})(?:_([a-f0-9-]{36}))?\.jsonl$`)
 var offsetPattern = regexp.MustCompile(`("end_byte_offset"\s*:\s*)[0-9]+`)
 
 func conversations(root string, db *sql.Conn) (map[string]thread, Summary, error) {
@@ -272,7 +273,11 @@ func Plan(root string, db *sql.Conn, provider, model string, models map[string]b
 		if obj["type"] != "session_meta" || !ok || data["id"] != id {
 			return fmt.Errorf("unexpected session identity in %s", p)
 		}
-		files[id] = append(files[id], &record{base: base, path: p, line: line, obj: obj, data: data})
+		segment := id
+		if match := filenameID.FindStringSubmatch(filepath.Base(base)); match != nil && match[1] == id && match[2] != "" {
+			segment = match[2]
+		}
+		files[segment] = append(files[segment], &record{base: base, path: p, owner: id, line: line, obj: obj, data: data})
 		selected[p] = true
 		return nil
 	})
@@ -319,7 +324,11 @@ func Plan(root string, db *sql.Conn, provider, model string, models map[string]b
 			if !ok {
 				return fmt.Errorf("missing history identity in %s", p)
 			}
-			files[id] = append(files[id], &record{base: p, path: p, line: line, obj: obj, data: data, protected: dir != sessions || !active[id] || obj["type"] != "session_meta"})
+			segment := id
+			if match := filenameID.FindStringSubmatch(filepath.Base(strings.TrimSuffix(p, ".zst"))); match != nil && match[1] == id && match[2] != "" {
+				segment = match[2]
+			}
+			files[segment] = append(files[segment], &record{base: p, path: p, owner: id, line: line, obj: obj, data: data, protected: dir != sessions || !active[id] || obj["type"] != "session_meta"})
 			return nil
 		})
 		if e != nil {
@@ -377,7 +386,7 @@ func Plan(root string, db *sql.Conn, provider, model string, models map[string]b
 				out.References++
 				changed = true
 			}
-			_, eligible := threads[id]
+			_, eligible := threads[r.owner]
 			if eligible && selected[r.path] && r.data["model_provider"] != provider {
 				r.data["model_provider"] = provider
 				changed = true
@@ -387,19 +396,18 @@ func Plan(root string, db *sql.Conn, provider, model string, models map[string]b
 			}
 			var updated []byte
 			if eligible && selected[r.path] {
-				var err error
-				updated, err = json.Marshal(r.obj)
-				if err != nil {
+				var buf bytes.Buffer
+				encoder := json.NewEncoder(&buf)
+				encoder.SetEscapeHTML(false)
+				if err := encoder.Encode(r.obj); err != nil {
 					return 0, err
 				}
-				updated = bytes.ReplaceAll(updated, []byte(`\u003c`), []byte("<"))
-				updated = bytes.ReplaceAll(updated, []byte(`\u003e`), []byte(">"))
-				updated = bytes.ReplaceAll(updated, []byte(`\u0026`), []byte("&"))
+				updated = bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
 				if n := len(r.line) - 1 - len(updated); n > 0 {
 					updated = append(updated, bytes.Repeat([]byte(" "), n)...)
 				}
 				updated = append(updated, '\n')
-				affected[id] = true
+				affected[r.owner] = true
 			} else {
 				loc := offsetPattern.FindSubmatchIndex(r.line)
 				if loc == nil {
