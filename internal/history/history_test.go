@@ -3,9 +3,13 @@ package history
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
+	"fmt"
+	"github.com/klauspost/compress/zstd"
 	_ "github.com/mattn/go-sqlite3"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -85,5 +89,159 @@ func TestProtectedReferenceBlocksGrowingHeader(t *testing.T) {
 	}
 	if _, err = Plan(root, c, "a-much-longer-provider", "model", map[string]bool{"model": true}); err == nil {
 		t.Fatal("expected protected history error")
+	}
+}
+
+func TestPlanRejectsMissingProjectionSchemaWithoutChanges(t *testing.T) {
+	db, _ := sql.Open("sqlite3", ":memory:")
+	defer db.Close()
+	c, _ := db.Conn(context.Background())
+	defer c.Close()
+	for _, q := range []string{`create table threads(id, rollout_path, model_provider, model, archived, source, attached_thread_parent_id, preview)`, `attach ':memory:' as h`} {
+		if _, err := c.ExecContext(context.Background(), q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := Plan(t.TempDir(), c, "p", "m", nil); err == nil {
+		t.Fatal("expected schema error")
+	}
+}
+
+func TestPlanRejectsMalformedHeaderAndOffset(t *testing.T) {
+	for _, header := range []string{`{"type":"session_meta","payload":{"id":"id"}} trailing`, `{"type":"session_meta","payload":{"id":"id","history_base":{"thread_id":"parent","end_byte_offset":"bad"}}}`} {
+		t.Run(header, func(t *testing.T) {
+			root := t.TempDir()
+			p := filepath.Join(root, "sessions", "a.jsonl")
+			if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, []byte(header+"\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			db, _ := sql.Open("sqlite3", ":memory:")
+			defer db.Close()
+			c, _ := db.Conn(context.Background())
+			defer c.Close()
+			for _, q := range []string{`create table threads(id, rollout_path, model_provider, model, archived, source, attached_thread_parent_id, preview)`, `attach ':memory:' as h`, `create table h.thread_turns(thread_id,turn_id,rollout_byte_offset,rollout_end_byte_offset)`, `create table h.thread_history_projection_state(thread_id,next_rollout_byte_offset,items_revision_byte_offset)`} {
+				if _, err := c.ExecContext(context.Background(), q); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := c.ExecContext(context.Background(), `insert into threads values('id',?,'p','m',0,'cli',NULL,'hi')`, p); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Plan(root, c, "p", "m", nil); err == nil {
+				t.Fatal("expected invalid header error")
+			}
+		})
+	}
+}
+
+func TestPlanCompressedTransitiveLegacyAndEligibility(t *testing.T) {
+	root := t.TempDir()
+	id := "12345678-1234-1234-1234-123456789abc"
+	child := "child"
+	grand := "grand"
+	path := filepath.Join(root, "sessions", "rollout-"+id+".jsonl")
+	childPath := filepath.Join(root, "sessions", "child.jsonl")
+	grandPath := filepath.Join(root, "sessions", "grand.jsonl")
+	archivePath := filepath.Join(root, "archived_sessions", "same.jsonl")
+	for _, p := range []string{path, archivePath} {
+		if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	enc, err := zstd.NewWriter(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	compressed := enc.EncodeAll([]byte(`{"type":"session_meta","payload":{"id":"`+id+`","model_provider":"x"}}`+"\nbody\n"), nil)
+	enc.Close()
+	if err = os.WriteFile(path+".zst", compressed, 0600); err != nil {
+		t.Fatal(err)
+	}
+	childHeader := `{ "type": "session_meta", "id": "child", "history_base": { "thread_id": "` + id + `", "end_byte_offset": 9 }, "extra": "preserve spaces" }` + "\n"
+	grandHeader := `{"type":"session_meta","id":"grand","history_base":{"thread_id":"child","end_byte_offset":9}}` + "\n"
+	archiveHeader := `{"type":"session_meta","payload":{"id":"` + id + `","history_base":{"thread_id":"unrelated","end_byte_offset":9}}}` + "\n"
+	for p, content := range map[string]string{childPath: childHeader, grandPath: grandHeader, archivePath: archiveHeader} {
+		if err = os.WriteFile(p, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db, _ := sql.Open("sqlite3", ":memory:")
+	defer db.Close()
+	c, _ := db.Conn(context.Background())
+	defer c.Close()
+	for _, q := range []string{`create table threads(id, rollout_path, model_provider, model, archived, source, attached_thread_parent_id, preview)`, `attach ':memory:' as h`, `create table h.thread_turns(thread_id,turn_id,rollout_byte_offset,rollout_end_byte_offset)`, `create table h.thread_history_projection_state(thread_id,next_rollout_byte_offset,items_revision_byte_offset)`} {
+		if _, err = c.ExecContext(context.Background(), q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, args := range [][]any{{id, path, "x", "old", 0, "cli", nil, "hi"}, {child, childPath, "x", "m", 0, "cli", nil, ""}, {grand, grandPath, "x", "m", 0, "cli", nil, ""}, {"missing", filepath.Join(root, "missing"), "x", "m", 0, "cli", nil, "hi"}, {"archived", archivePath, "x", "m", 1, "cli", nil, "hi"}} {
+		if _, err = c.ExecContext(context.Background(), `insert into threads values(?,?,?,?,?,?,?,?)`, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err = c.ExecContext(context.Background(), `insert into h.thread_turns values(?,?,?,?)`, child, "turn", int64(100), int64(0)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = c.ExecContext(context.Background(), `insert into h.thread_history_projection_state values(?,?,?)`, id, int64(100), nil); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Plan(root, c, "provider-that-is-much-longer", "new", map[string]bool{"new": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Eligible != 1 || got.Excluded != 3 || got.Missing != 1 || got.Archived != 1 || got.References != 2 || got.Substitutions != 1 {
+		t.Fatalf("unexpected summary %+v", got)
+	}
+	if len(got.Files) != 3 {
+		t.Fatalf("files %+v", got.Files)
+	}
+	foundChild, foundGrand, foundProjection, foundTurn := false, false, false, false
+	var rootShift int
+	for _, f := range got.Files {
+		if f.Path == path+".zst" {
+			rootShift = len(f.After) - len(f.Before)
+		}
+	}
+	for _, f := range got.Files {
+		if f.Path == archivePath {
+			t.Fatal("archive must remain unchanged")
+		}
+		if f.Path == childPath {
+			foundChild = true
+			expected := strings.Replace(childHeader, `"end_byte_offset": 9`, fmt.Sprintf(`"end_byte_offset": %d`, 9+rootShift), 1)
+			if string(f.After) != expected {
+				t.Fatalf("legacy bytes changed: %s", f.After)
+			}
+		}
+		if f.Path == grandPath {
+			foundGrand = true
+		}
+	}
+	for _, r := range got.Rows {
+		if r.Table == "h.thread_turns" {
+			foundTurn = true
+			if r.After[0] != int64(101) || r.After[1] != int64(0) {
+				t.Fatalf("turn %+v", r)
+			}
+		}
+		if r.Table == "h.thread_history_projection_state" {
+			foundProjection = true
+			if r.After[0].(int64) <= 100 || r.After[1] != nil {
+				t.Fatalf("projection %+v", r)
+			}
+		}
+	}
+	if !foundChild || !foundGrand || !foundProjection || !foundTurn {
+		t.Fatalf("missing files or projections: %+v", got)
+	}
+	b, err := json.Marshal(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `"eligible":1`) || strings.Contains(string(b), `"Files"`) {
+		t.Fatalf("unexpected JSON %s", b)
 	}
 }

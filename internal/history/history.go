@@ -17,12 +17,19 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
-type Summary struct{ Eligible, Excluded, Missing, Archived int }
+type Summary struct {
+	Eligible int `json:"eligible"`
+	Excluded int `json:"excluded"`
+	Missing  int `json:"missing"`
+	Archived int `json:"archived"`
+}
 type Changes struct {
 	Summary
-	Affected, References, Substitutions int
-	Files                               []File `json:"-"`
-	Rows                                []Row  `json:"-"`
+	Affected      int    `json:"affected"`
+	References    int    `json:"references"`
+	Substitutions int    `json:"substitutions"`
+	Files         []File `json:"-"`
+	Rows          []Row  `json:"-"`
 }
 type File struct {
 	Path          string
@@ -147,6 +154,30 @@ func readHeader(p string) ([]byte, map[string]any, error) {
 	if e = d.Decode(&obj); e != nil {
 		return nil, nil, e
 	}
+	var extra any
+	if err := d.Decode(&extra); err != io.EOF {
+		return nil, nil, fmt.Errorf("invalid header in %s", p)
+	}
+	if obj == nil {
+		return nil, nil, fmt.Errorf("invalid header in %s", p)
+	}
+	data := payload(obj)
+	if raw, exists := data["history_base"]; exists && raw != nil {
+		parent, ok := raw.(map[string]any)
+		if !ok {
+			return nil, nil, fmt.Errorf("invalid history base in %s", p)
+		}
+		if v, exists := parent["end_byte_offset"]; exists && v != nil {
+			n, ok := v.(json.Number)
+			if !ok {
+				return nil, nil, fmt.Errorf("invalid history offset in %s", p)
+			}
+			i, err := n.Int64()
+			if err != nil || i < 0 {
+				return nil, nil, fmt.Errorf("invalid history offset in %s", p)
+			}
+		}
+	}
 	return line, obj, nil
 }
 func payload(obj map[string]any) map[string]any {
@@ -198,6 +229,18 @@ func Plan(root string, db *sql.Conn, provider, model string, models map[string]b
 		return out, e
 	}
 	ctx := context.Background()
+	for _, query := range []string{
+		`select thread_id,turn_id,rollout_byte_offset,rollout_end_byte_offset from h.thread_turns limit 0`,
+		`select thread_id,next_rollout_byte_offset,items_revision_byte_offset from h.thread_history_projection_state limit 0`,
+	} {
+		rows, err := db.QueryContext(ctx, query)
+		if err != nil {
+			return out, err
+		}
+		if err = rows.Close(); err != nil {
+			return out, err
+		}
+	}
 	files := map[string][]*record{}
 	selected := map[string]bool{}
 	paths := map[string]string{}
@@ -326,12 +369,16 @@ func Plan(root string, db *sql.Conn, provider, model string, models map[string]b
 				if r.protected {
 					return 0, fmt.Errorf("protected history would be invalidated in %s", r.path)
 				}
-				parent["end_byte_offset"] = json.Number(fmt.Sprint(number(parent["end_byte_offset"]) + shift))
+				oldOffset := number(parent["end_byte_offset"])
+				if (shift > 0 && oldOffset > int64(^uint64(0)>>1)-shift) || (shift < 0 && oldOffset < -shift) {
+					return 0, fmt.Errorf("invalid history offset in %s", r.path)
+				}
+				parent["end_byte_offset"] = json.Number(fmt.Sprint(oldOffset + shift))
 				out.References++
 				changed = true
 			}
 			_, eligible := threads[id]
-			if eligible && r.data["model_provider"] != provider {
+			if eligible && selected[r.path] && r.data["model_provider"] != provider {
 				r.data["model_provider"] = provider
 				changed = true
 			}
@@ -339,7 +386,7 @@ func Plan(root string, db *sql.Conn, provider, model string, models map[string]b
 				continue
 			}
 			var updated []byte
-			if eligible {
+			if eligible && selected[r.path] {
 				var err error
 				updated, err = json.Marshal(r.obj)
 				if err != nil {
@@ -354,10 +401,14 @@ func Plan(root string, db *sql.Conn, provider, model string, models map[string]b
 				updated = append(updated, '\n')
 				affected[id] = true
 			} else {
-				updated = offsetPattern.ReplaceAllFunc(r.line, func(b []byte) []byte {
-					parts := offsetPattern.FindSubmatch(b)
-					return append(parts[1], []byte(fmt.Sprint(number(parent["end_byte_offset"])))...)
-				})
+				loc := offsetPattern.FindSubmatchIndex(r.line)
+				if loc == nil {
+					return 0, fmt.Errorf("missing history offset in %s", r.path)
+				}
+				updated = append([]byte(nil), r.line[:loc[0]]...)
+				updated = append(updated, r.line[loc[2]:loc[3]]...)
+				updated = append(updated, []byte(fmt.Sprint(number(parent["end_byte_offset"])))...)
+				updated = append(updated, r.line[loc[1]:]...)
 			}
 			var verify map[string]any
 			dec := json.NewDecoder(bytes.NewReader(updated))
@@ -429,44 +480,55 @@ func Plan(root string, db *sql.Conn, provider, model string, models map[string]b
 	for _, spec := range []struct {
 		table, keys, cols string
 		n                 int
-	}{{"h.thread_turns", "thread_id,turn_id", "rollout_byte_offset,rollout_end_byte_offset", 2}, {"h.thread_history_projection_state", "thread_id", "next_rollout_byte_offset,items_revision_byte_offset", 1}} {
-		for _, id := range ids {
+	}{
+		{"h.thread_turns", "thread_id,turn_id", "rollout_byte_offset,rollout_end_byte_offset", 2},
+		{"h.thread_history_projection_state", "thread_id", "next_rollout_byte_offset,items_revision_byte_offset", 1},
+	} {
+		rs, err := db.QueryContext(ctx, "select "+spec.keys+","+spec.cols+" from "+spec.table)
+		if err != nil {
+			return out, err
+		}
+		for rs.Next() {
+			values := make([]any, spec.n+2)
+			dest := make([]any, len(values))
+			for i := range values {
+				dest[i] = &values[i]
+			}
+			if err = rs.Scan(dest...); err != nil {
+				rs.Close()
+				return out, err
+			}
+			id, ok := values[0].(string)
+			if !ok {
+				rs.Close()
+				return out, fmt.Errorf("invalid thread id in %s", spec.table)
+			}
 			shift := deltas[id]
-			if shift == 0 {
-				continue
-			}
-			rs, e := db.QueryContext(ctx, "select "+spec.keys+","+spec.cols+" from "+spec.table+" where thread_id=?", id)
-			if e != nil {
-				return out, e
-			}
-			for rs.Next() {
-				values := make([]any, spec.n+2)
-				dest := make([]any, len(values))
-				for i := range values {
-					dest[i] = &values[i]
+			before := append([]any(nil), values[spec.n:]...)
+			after := append([]any(nil), before...)
+			changed := false
+			for i, v := range after {
+				if v == nil {
+					continue
 				}
-				if e = rs.Scan(dest...); e != nil {
+				n, ok := v.(int64)
+				if !ok || n < 0 || (shift > 0 && n > int64(^uint64(0)>>1)-shift) || (shift < 0 && n != 0 && n < -shift) {
 					rs.Close()
-					return out, e
+					return out, fmt.Errorf("invalid projection offset in %s", spec.table)
 				}
-				before := append([]any(nil), values[spec.n:]...)
-				after := append([]any(nil), before...)
-				changed := false
-				for i, v := range after {
-					if n, ok := v.(int64); ok && n != 0 {
-						after[i] = n + shift
-						changed = true
-					}
-				}
-				if changed {
-					out.Rows = append(out.Rows, Row{spec.table, append([]any(nil), values[:spec.n]...), before, after})
+				if n != 0 && shift != 0 {
+					after[i] = n + shift
+					changed = true
 				}
 			}
-			e = rs.Err()
-			rs.Close()
-			if e != nil {
-				return out, e
+			if changed {
+				out.Rows = append(out.Rows, Row{spec.table, append([]any(nil), values[:spec.n]...), before, after})
 			}
+		}
+		err = rs.Err()
+		rs.Close()
+		if err != nil {
+			return out, err
 		}
 	}
 	return out, nil
