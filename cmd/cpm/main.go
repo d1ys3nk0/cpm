@@ -86,25 +86,25 @@ func run(args []string, out io.Writer, busy func() (bool, error)) error {
 		}
 	}
 	if len(words) == 0 {
-		return errors.New(usage)
+		return fmt.Errorf("invalid arguments\n%s", usage)
 	}
 	command := words[0]
 	if dry && command != "switch" && command != "toggle" {
-		return errors.New(usage)
+		return fmt.Errorf("invalid arguments\n%s", usage)
 	}
 	var name string
 	switch command {
 	case "info", "switch":
 		if len(words) != 2 {
-			return errors.New(usage)
+			return fmt.Errorf("invalid arguments\n%s", usage)
 		}
 		name = words[1]
 	case "status", "profiles", "toggle", "version":
 		if len(words) != 1 {
-			return errors.New(usage)
+			return fmt.Errorf("invalid arguments\n%s", usage)
 		}
 	default:
-		return errors.New(usage)
+		return fmt.Errorf("invalid arguments\n%s", usage)
 	}
 	if command == "version" {
 		return o.show(map[string]string{"version": version, "commit": commit}, "cpm %s (%s)", version, commit)
