@@ -299,7 +299,8 @@ func (p Profile) Render(raw []byte) ([]byte, error) {
 		if e != nil {
 			return nil, e
 		}
-		result = strings.TrimRight(result, "\r\n") + "\n\n" + string(b)
+		fragment := strings.TrimPrefix(string(b), "[model_providers]\n")
+		result = strings.TrimRight(result, "\r\n") + "\n\n" + strings.TrimLeft(fragment, "\r\n")
 	}
 	var actual map[string]any
 	if err := toml.Unmarshal([]byte(result), &actual); err != nil {
@@ -319,7 +320,11 @@ func (p Profile) Render(raw []byte) ([]byte, error) {
 		providers[k] = v
 	}
 	if len(providers) == 0 {
-		delete(old, "model_providers")
+		if _, exists := actual["model_providers"]; exists {
+			old["model_providers"] = providers
+		} else {
+			delete(old, "model_providers")
+		}
 	} else {
 		old["model_providers"] = providers
 	}
