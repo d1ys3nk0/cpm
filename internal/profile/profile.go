@@ -29,7 +29,6 @@ var validName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*$`)
 var validProvider = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 var assignment = regexp.MustCompile(`^(\s*)(model_provider|model_catalog_json|model)(\s*=\s*)("(?:[^"\\]|\\.)*"|'[^']*')(.*)$`)
 var section = regexp.MustCompile(`^\s*\[([^\]]+)\]\s*(?:#.*)?$`)
-var featureAssignment = regexp.MustCompile(`^(\s*api_key_model_discovery\s*=\s*)(true|false)(\s*(?:#.*)?)$`)
 
 func Names(root string) ([]string, error) {
 	entries, err := os.ReadDir(filepath.Join(root, "profiles"))
@@ -236,13 +235,6 @@ func (p Profile) Render(raw []byte) ([]byte, error) {
 	for k := range p.providers {
 		managed[k] = true
 	}
-	activeProvider, _ := old["model_provider"].(string)
-	oldProviders, _ := old["model_providers"].(map[string]any)
-	activeDefinition, _ := oldProviders[activeProvider].(map[string]any)
-	oldFeatures, _ := old["features"].(map[string]any)
-	_, oldRemote := activeDefinition["model_catalog_url"]
-	_, oldLocal := old["model_catalog_json"]
-	clearDiscovery := !p.IsRemote() && managed[activeProvider] && oldRemote && !oldLocal && oldFeatures[discoveryFeature] == true
 	trial := false
 	if catalog, ok := old["model_catalog_json"].(string); ok {
 		for _, name := range names {
@@ -260,7 +252,6 @@ func (p Profile) Render(raw []byte) ([]byte, error) {
 	seen := map[string]bool{}
 	current := ""
 	skip := false
-	featureTable := false
 	var out strings.Builder
 	for _, line := range strings.SplitAfter(string(raw), "\n") {
 		trimmed := strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r")
@@ -270,17 +261,6 @@ func (p Profile) Render(raw []byte) ([]byte, error) {
 			for k := range managed {
 				if current == "model_providers."+k || strings.HasPrefix(current, "model_providers."+k+".") {
 					skip = true
-				}
-			}
-			if current == "features" {
-				featureTable = true
-				if p.IsRemote() && oldFeatures[discoveryFeature] == nil {
-					out.WriteString(line)
-					if !strings.HasSuffix(line, "\n") {
-						out.WriteByte('\n')
-					}
-					out.WriteString(discoveryFeature + " = true\n")
-					continue
 				}
 			}
 		}
@@ -303,17 +283,6 @@ func (p Profile) Render(raw []byte) ([]byte, error) {
 				continue
 			}
 		}
-		if current == "features" {
-			if m := featureAssignment.FindStringSubmatch(trimmed); m != nil {
-				if clearDiscovery {
-					continue
-				}
-				if p.IsRemote() {
-					out.WriteString(m[1] + "true" + m[3] + strings.TrimPrefix(line, trimmed))
-					continue
-				}
-			}
-		}
 		if trial && current == "features" && regexp.MustCompile(`^\s*multi_agent_v2\s*=`).MatchString(trimmed) {
 			continue
 		}
@@ -327,9 +296,6 @@ func (p Profile) Render(raw []byte) ([]byte, error) {
 		}
 	}
 	result := prefix.String() + out.String()
-	if p.IsRemote() && !featureTable && oldFeatures == nil {
-		result = strings.TrimRight(result, "\r\n") + "\n\n[features]\n" + discoveryFeature + " = true\n"
-	}
 	if len(p.providers) > 0 {
 		b, e := toml.Marshal(map[string]any{"model_providers": p.providers})
 		if e != nil {
@@ -347,13 +313,6 @@ func (p Profile) Render(raw []byte) ([]byte, error) {
 	}
 	if p.IsRemote() {
 		delete(old, "model_catalog_json")
-		if oldFeatures == nil {
-			oldFeatures = map[string]any{}
-			old["features"] = oldFeatures
-		}
-		oldFeatures[discoveryFeature] = true
-	} else if clearDiscovery {
-		delete(oldFeatures, discoveryFeature)
 	}
 	providers, _ := old["model_providers"].(map[string]any)
 	if providers == nil {
@@ -379,6 +338,10 @@ func (p Profile) Render(raw []byte) ([]byte, error) {
 	}
 	if !reflect.DeepEqual(old, actual) {
 		return nil, fmt.Errorf("refusing to alter unrelated TOML settings")
+	}
+	if p.IsRemote() {
+		enabled := true
+		return (DiscoverySetting{Value: &enabled}).Apply([]byte(result))
 	}
 	return []byte(result), nil
 }

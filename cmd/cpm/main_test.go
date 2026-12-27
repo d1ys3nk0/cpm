@@ -102,6 +102,23 @@ func TestSwitchAndToggle(t *testing.T) {
 }
 
 func TestSwitchWithRemoteCatalog(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		config      string
+		localConfig string
+	}{
+		{"table without a prior flag", "[features]\nother = true\n", "[features]\nother = true"},
+		{"inline with a prior false flag", "features = { other = true, api_key_model_discovery = false } # retain\n", "features = { other = true, api_key_model_discovery = false } # retain"},
+		{"dotted with a prior true flag", "features.other = true\nfeatures.api_key_model_discovery = true\n", "features.other = true\nfeatures.api_key_model_discovery = true"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			testSwitchWithRemoteCatalog(t, tt.config, tt.localConfig)
+		})
+	}
+}
+
+func testSwitchWithRemoteCatalog(t *testing.T, originalFeatures, expectedLocalFeatures string) {
+	t.Helper()
 	root := switchFixture(t)
 	var catalog atomic.Value
 	catalog.Store(`{"models":[{"slug":"test"},{"slug":"remote-alias"}]}`)
@@ -146,7 +163,7 @@ wire_api = "responses"
 env_key = "CPM_REMOTE_TEST_KEY"
 model_catalog_url = "%s/v1/models"
 `, server.URL, server.URL))
-	write(filepath.Join(root, "config.toml"), "# keep\n[features]\nother = true\n")
+	write(filepath.Join(root, "config.toml"), "# keep\n"+originalFeatures)
 	const id = "12345678-1234-1234-1234-123456789abc"
 	rollout := filepath.Join(root, "sessions", "rollout-"+id+".jsonl")
 	write(rollout, `{"type":"session_meta","payload":{"id":"`+id+`","model_provider":"old"}}`+"\n")
@@ -222,9 +239,11 @@ model_catalog_url = "%s/v1/models"
 	}
 	catalog.Store("")
 	ok("switch personal")
-	if strings.Contains(read(configPath), "model_catalog_url") || strings.Contains(read(configPath), "api_key_model_discovery") ||
-		!strings.Contains(read(configPath), "model_catalog_json") || hits.Load() != 6 {
-		t.Fatal("switching to a local profile required the remote catalog or retained its settings")
+	if local := read(configPath); strings.Contains(local, "model_catalog_url") ||
+		!strings.Contains(local, expectedLocalFeatures) ||
+		(strings.Contains(local, "api_key_model_discovery") != strings.Contains(expectedLocalFeatures, "api_key_model_discovery")) ||
+		!strings.Contains(local, "model_catalog_json") || hits.Load() != 6 {
+		t.Fatal("switching to a local profile required the remote catalog or failed to restore the prior discovery setting")
 	}
 	catalog.Store(`{"models":[{"slug":"other"}]}`)
 	if _, err := call("toggle --dry"); err == nil {

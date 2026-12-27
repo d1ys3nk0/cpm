@@ -51,8 +51,9 @@ func running() (bool, error) {
 }
 
 type state struct {
-	Active   string `json:"active"`
-	Previous string `json:"previous"`
+	Active    string                    `json:"active"`
+	Previous  string                    `json:"previous"`
+	Discovery *profile.DiscoverySetting `json:"previous_discovery,omitempty"`
 }
 
 type output struct {
@@ -175,7 +176,7 @@ func run(args []string, out io.Writer, busy func() (bool, error)) error {
 		return o.show(struct {
 			state
 			history.Summary
-		}{state{active, saved.Previous}, stats},
+		}{state{Active: active, Previous: saved.Previous}, stats},
 			"Active       %s\nPrevious     %s\nEligible     %d\nExcluded     %d (including %d missing)\nArchived     %d", label(active), label(saved.Previous), stats.Eligible, stats.Excluded, stats.Missing, stats.Archived)
 	}
 	if command == "toggle" {
@@ -195,6 +196,19 @@ func run(args []string, out io.Writer, busy func() (bool, error)) error {
 	if err != nil {
 		return err
 	}
+	discovery := saved.Discovery
+	if active == "" || active != saved.Active {
+		discovery = nil
+	}
+	if p.IsRemote() && discovery == nil {
+		discovery, err = profile.ReadDiscovery(raw)
+	} else if !p.IsRemote() && discovery != nil {
+		rendered, err = discovery.Apply(rendered)
+		discovery = nil
+	}
+	if err != nil {
+		return err
+	}
 	models, err := p.ResolveModels()
 	if err != nil {
 		return err
@@ -207,7 +221,7 @@ func run(args []string, out io.Writer, busy func() (bool, error)) error {
 		if !p.Available {
 			return errors.New("missing credentials for selected profile")
 		}
-		next := state{name, active}
+		next := state{Active: name, Previous: active, Discovery: discovery}
 		if name == active {
 			next.Previous = saved.Previous
 		}
