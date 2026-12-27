@@ -20,12 +20,16 @@ type Profile struct {
 	Models                               map[string]bool
 	root                                 string
 	providers                            map[string]any
+	remote                               *remoteCatalog
 }
+
+const discoveryFeature = "api_key_model_discovery"
 
 var validName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*$`)
 var validProvider = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 var assignment = regexp.MustCompile(`^(\s*)(model_provider|model_catalog_json|model)(\s*=\s*)("(?:[^"\\]|\\.)*"|'[^']*')(.*)$`)
 var section = regexp.MustCompile(`^\s*\[([^\]]+)\]\s*(?:#.*)?$`)
+var featureAssignment = regexp.MustCompile(`^(\s*api_key_model_discovery\s*=\s*)(true|false)(\s*(?:#.*)?)$`)
 
 func Names(root string) ([]string, error) {
 	entries, err := os.ReadDir(filepath.Join(root, "profiles"))
@@ -64,59 +68,33 @@ func Load(root, name string) (Profile, error) {
 		return p, fmt.Errorf("invalid profile configuration: %w", err)
 	}
 	for k := range cfg {
-		if k != "model_provider" && k != "model_catalog_json" && k != "model" && k != "model_providers" {
+		if k != "model_provider" && k != "model_catalog_json" && k != "model" && k != "model_providers" && k != "features" {
 			return p, fmt.Errorf("invalid profile setting")
 		}
 	}
 	p.Provider, _ = cfg["model_provider"].(string)
 	p.Model, _ = cfg["model"].(string)
-	catalog, _ := cfg["model_catalog_json"].(string)
-	if !validProvider.MatchString(p.Provider) || p.Model == "" || catalog == "" {
+	catalog, catalogString := cfg["model_catalog_json"].(string)
+	_, hasCatalog := cfg["model_catalog_json"]
+	if !validProvider.MatchString(p.Provider) || p.Model == "" || (hasCatalog && (!catalogString || catalog == "")) {
 		return p, fmt.Errorf("invalid profile settings")
 	}
-	resolved, err := filepath.EvalSymlinks(filepath.Join(dir, catalog))
-	if err != nil {
-		return p, err
-	}
-	absDir, err := filepath.Abs(dir)
-	if err != nil {
-		return p, err
-	}
-	absDir, err = filepath.EvalSymlinks(absDir)
-	if err != nil {
-		return p, err
-	}
-	resolved, err = filepath.Abs(resolved)
-	if err != nil {
-		return p, err
-	}
-	if filepath.Dir(resolved) != absDir {
-		return p, fmt.Errorf("catalog must be inside profile directory")
-	}
-	p.Catalog = resolved
-	data, err := os.ReadFile(resolved)
-	if err != nil {
-		return p, err
-	}
-	var catalogData struct {
-		Models []struct {
-			Slug string `json:"slug"`
-		} `json:"models"`
-	}
-	if err = json.Unmarshal(data, &catalogData); err != nil {
-		return p, fmt.Errorf("invalid model catalog")
-	}
-	p.Models = map[string]bool{}
-	for _, m := range catalogData.Models {
-		if m.Slug == "" || p.Models[m.Slug] {
-			return p, fmt.Errorf("invalid model catalog")
+	if features, exists := cfg["features"]; exists {
+		settings, ok := features.(map[string]any)
+		if !ok || len(settings) != 1 || settings[discoveryFeature] != true || hasCatalog {
+			return p, fmt.Errorf("invalid profile feature settings")
 		}
-		p.Models[m.Slug] = true
 	}
-	if !p.Models[p.Model] {
-		return p, fmt.Errorf("default model absent from catalog")
+	if hasCatalog {
+		p.Catalog, p.Models, err = loadLocalCatalog(dir, catalog, p.Model)
+		if err != nil {
+			return p, err
+		}
 	}
 	if p.Provider == "openai" {
+		if !hasCatalog {
+			return p, fmt.Errorf("built-in provider requires a local catalog")
+		}
 		if _, ok := cfg["model_providers"]; ok {
 			return p, fmt.Errorf("built-in provider cannot be overridden")
 		}
@@ -151,35 +129,45 @@ func Load(root, name string) (Profile, error) {
 	if provider["wire_api"] != "responses" {
 		return p, fmt.Errorf("invalid provider wire API")
 	}
+	if !hasCatalog {
+		catalogURL, exists := provider["model_catalog_url"]
+		if !exists {
+			return p, fmt.Errorf("missing model catalog")
+		}
+		p.remote, err = parseRemoteCatalog(provider, catalogURL)
+		if err != nil {
+			return p, err
+		}
+	}
 	key := provider["env_key"].(string)
 	p.Auth = "environment or ~/.codex/.env (" + key + ")"
 	if strings.TrimSpace(os.Getenv(key)) != "" {
 		p.Auth = "environment (" + key + ")"
 		p.Available = true
-	} else if dotenvHasKey(filepath.Join(root, ".env"), key) {
+	} else if dotenvValue(filepath.Join(root, ".env"), key) != "" {
 		p.Auth = "~/.codex/.env (" + key + ")"
 		p.Available = true
 	}
 	return p, nil
 }
 
-func dotenvHasKey(path, key string) bool {
+func dotenvValue(path, key string) string {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return false
+		return ""
 	}
 	pattern := regexp.MustCompile(`^\s*(?:export\s+)?` + regexp.QuoteMeta(key) + `\s*=\s*(?:"([^"]*)"|'([^']*)'|([^'"\s#]\S*))\s*(?:#.*)?$`)
 	for _, line := range strings.Split(strings.TrimPrefix(string(data), "\ufeff"), "\n") {
 		if m := pattern.FindStringSubmatch(strings.TrimSpace(line)); m != nil {
 			for _, v := range m[1:] {
 				if strings.TrimSpace(v) != "" {
-					return true
+					return v
 				}
 			}
-			return false
+			return ""
 		}
 	}
-	return false
+	return ""
 }
 
 func Detect(root string, raw []byte) (string, error) {
@@ -199,7 +187,15 @@ func Detect(root string, raw []byte) (string, error) {
 		}
 		catalog, _ := cfg["model_catalog_json"].(string)
 		trial := filepath.Join(root, "profiles", name, "models-v1.json")
-		if cfg["model_provider"] != p.Provider || cfg["model"] != p.Model || (catalog != p.Catalog && catalog != trial) {
+		if cfg["model_provider"] != p.Provider || cfg["model"] != p.Model {
+			continue
+		}
+		if p.IsRemote() {
+			features, _ := cfg["features"].(map[string]any)
+			if _, hasCatalog := cfg["model_catalog_json"]; hasCatalog || features[discoveryFeature] != true {
+				continue
+			}
+		} else if catalog != p.Catalog && catalog != trial {
 			continue
 		}
 		current, _ := cfg["model_providers"].(map[string]any)
@@ -240,6 +236,13 @@ func (p Profile) Render(raw []byte) ([]byte, error) {
 	for k := range p.providers {
 		managed[k] = true
 	}
+	activeProvider, _ := old["model_provider"].(string)
+	oldProviders, _ := old["model_providers"].(map[string]any)
+	activeDefinition, _ := oldProviders[activeProvider].(map[string]any)
+	oldFeatures, _ := old["features"].(map[string]any)
+	_, oldRemote := activeDefinition["model_catalog_url"]
+	_, oldLocal := old["model_catalog_json"]
+	clearDiscovery := !p.IsRemote() && managed[activeProvider] && oldRemote && !oldLocal && oldFeatures[discoveryFeature] == true
 	trial := false
 	if catalog, ok := old["model_catalog_json"].(string); ok {
 		for _, name := range names {
@@ -251,9 +254,13 @@ func (p Profile) Render(raw []byte) ([]byte, error) {
 		}
 	}
 	values := map[string]string{"model_provider": p.Provider, "model_catalog_json": p.Catalog, "model": p.Model}
+	if p.IsRemote() {
+		delete(values, "model_catalog_json")
+	}
 	seen := map[string]bool{}
 	current := ""
 	skip := false
+	featureTable := false
 	var out strings.Builder
 	for _, line := range strings.SplitAfter(string(raw), "\n") {
 		trimmed := strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r")
@@ -265,13 +272,28 @@ func (p Profile) Render(raw []byte) ([]byte, error) {
 					skip = true
 				}
 			}
+			if current == "features" {
+				featureTable = true
+				if p.IsRemote() && oldFeatures[discoveryFeature] == nil {
+					out.WriteString(line)
+					if !strings.HasSuffix(line, "\n") {
+						out.WriteByte('\n')
+					}
+					out.WriteString(discoveryFeature + " = true\n")
+					continue
+				}
+			}
 		}
 		if skip {
 			continue
 		}
 		if current == "" {
 			if m := assignment.FindStringSubmatch(trimmed); m != nil {
-				b, _ := json.Marshal(values[m[2]])
+				value, exists := values[m[2]]
+				if !exists {
+					continue
+				}
+				b, _ := json.Marshal(value)
 				ending := ""
 				if strings.HasSuffix(line, "\n") {
 					ending = "\n"
@@ -281,6 +303,17 @@ func (p Profile) Render(raw []byte) ([]byte, error) {
 				continue
 			}
 		}
+		if current == "features" {
+			if m := featureAssignment.FindStringSubmatch(trimmed); m != nil {
+				if clearDiscovery {
+					continue
+				}
+				if p.IsRemote() {
+					out.WriteString(m[1] + "true" + m[3] + strings.TrimPrefix(line, trimmed))
+					continue
+				}
+			}
+		}
 		if trial && current == "features" && regexp.MustCompile(`^\s*multi_agent_v2\s*=`).MatchString(trimmed) {
 			continue
 		}
@@ -288,12 +321,15 @@ func (p Profile) Render(raw []byte) ([]byte, error) {
 	}
 	var prefix strings.Builder
 	for _, k := range []string{"model_provider", "model_catalog_json", "model"} {
-		if !seen[k] {
-			b, _ := json.Marshal(values[k])
+		if value, exists := values[k]; exists && !seen[k] {
+			b, _ := json.Marshal(value)
 			fmt.Fprintf(&prefix, "%s = %s\n", k, b)
 		}
 	}
 	result := prefix.String() + out.String()
+	if p.IsRemote() && !featureTable && oldFeatures == nil {
+		result = strings.TrimRight(result, "\r\n") + "\n\n[features]\n" + discoveryFeature + " = true\n"
+	}
 	if len(p.providers) > 0 {
 		b, e := toml.Marshal(map[string]any{"model_providers": p.providers})
 		if e != nil {
@@ -308,6 +344,16 @@ func (p Profile) Render(raw []byte) ([]byte, error) {
 	}
 	for k, v := range values {
 		old[k] = v
+	}
+	if p.IsRemote() {
+		delete(old, "model_catalog_json")
+		if oldFeatures == nil {
+			oldFeatures = map[string]any{}
+			old["features"] = oldFeatures
+		}
+		oldFeatures[discoveryFeature] = true
+	} else if clearDiscovery {
+		delete(oldFeatures, discoveryFeature)
 	}
 	providers, _ := old["model_providers"].(map[string]any)
 	if providers == nil {

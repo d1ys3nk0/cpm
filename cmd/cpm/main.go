@@ -195,7 +195,11 @@ func run(args []string, out io.Writer, busy func() (bool, error)) error {
 	if err != nil {
 		return err
 	}
-	changes, err := history.Plan(root, db, p.Provider, p.Model, p.Models)
+	models, err := p.ResolveModels()
+	if err != nil {
+		return err
+	}
+	changes, err := history.Plan(root, db, p.Provider, p.Model, models)
 	if err != nil {
 		return err
 	}
@@ -264,6 +268,10 @@ func inspect(o output, root, name string) error {
 		p, err := profile.Load(root, name)
 		if err != nil {
 			return err
+		}
+		if p.IsRemote() {
+			return o.show(map[string]any{"name": p.Name, "provider": p.Provider, "model": p.Model, "catalog": "remote", "models": nil, "authentication": p.Auth, "credentials_available": p.Available},
+				"Profile      %s\nProvider     %s\nModel        %s\nCatalog      remote (checked on switch)\nAuth         %s\nCredentials  %t", p.Name, p.Provider, p.Model, p.Auth, p.Available)
 		}
 		return o.show(map[string]any{"name": p.Name, "provider": p.Provider, "model": p.Model, "catalog": p.Catalog, "models": len(p.Models), "authentication": p.Auth, "credentials_available": p.Available},
 			"Profile      %s\nProvider     %s\nModel        %s\nCatalog      %s (%d models)\nAuth         %s\nCredentials  %t", p.Name, p.Provider, p.Model, p.Catalog, len(p.Models), p.Auth, p.Available)

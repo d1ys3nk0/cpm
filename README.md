@@ -1,6 +1,6 @@
 # Codex Profile Manager
 
-CPM switches the model provider used by Codex on macOS, including the provider recorded in existing conversations. Resume an older conversation under a different provider while keeping its identity and history. CPM runs locally as your user. It does not sign you in, proxy requests or contact a provider.
+CPM switches the model provider used by Codex on macOS, including the provider recorded in existing conversations. Resume an older conversation under a different provider while keeping its identity and history. CPM runs as your local user and can read a provider's catalog during a switch.
 
 **Back up your Codex home before your first switch.** CPM edits private Codex storage formats that may change across releases. Switching can send earlier conversation context to a different provider when you resume. Only select a provider trusted to receive that context.
 
@@ -24,9 +24,17 @@ Check that the directory is on your PATH and that the destination is available b
 
 Start with an initialized Codex home. CPM uses `~/.codex` unless you set an absolute `CODEX_HOME`. Create one directory per profile under `profiles/`. Use letters, digits, underscores and hyphens, beginning with a letter or digit. Keep these directories private.
 
-See [personal](examples/profiles/personal/config.toml) for the signed-in OpenAI provider and [office](examples/profiles/office/config.toml) for a custom Responses endpoint. Replace the example model and gateway. Supply a complete Codex-compatible model catalog in each directory. The example JSON files only illustrate the slug list CPM reads. Catalog slugs must be unique and include the selected model.
+See [personal](examples/profiles/personal/config.toml) for the signed-in OpenAI provider and [office](examples/profiles/office/config.toml) for a custom Responses endpoint with a local catalog. Replace the example model and gateway. For a local profile, supply a complete Codex-compatible model catalog in its directory. The example JSON files illustrate the slug list CPM reads. Catalog slugs must be unique and include the selected model.
 
 For OpenAI, sign in through Codex using file-backed authentication. For a custom provider, set the variable named by `env_key` in your environment or in the Codex home's `.env` file. CPM checks the environment first and never executes the file. Readiness reports local credential presence only. Ensure the Codex process also has access to the variable.
+
+### Remote catalogs
+
+Use the [remote profile example](examples/profiles/remote/config.toml) for LiteLLM. Set the default model to an alias available to the profile's Virtual Key. Set `model_catalog_url` in the provider table and omit `model_catalog_json`. CPM enables Codex's `api_key_model_discovery` when it selects the profile. Use a Codex version that supports both settings.
+
+The catalog endpoint must share the provider's origin and use HTTPS. HTTP is allowed for loopback IP addresses in local fixtures. CPM sends the profile's `env_key` as a bearer token in a direct GET and expects the Codex catalog format with a `models` array. LiteLLM selects this format through the `client_version` parameter, which CPM supplies. CPM supports the provider's `query_params` for this request. Use standard `env_key` authentication for remote profiles.
+
+Each switch or dry run to a remote profile fetches a fresh catalog. If the gateway is unavailable, the response is invalid, or the default model is missing, CPM stops before applying the switch. Profile inspection and switches to local profiles work offline. Codex fetches its own picker data on its refresh schedule.
 
 ## Use
 
