@@ -151,3 +151,53 @@ func TestInsertProvider(t *testing.T) {
 	invoke(t, "switch sws")
 	expectFile(t, path, "model_provider = \"sws\"\n"+rest)
 }
+
+func TestCatalogSelectsExactSlugsAndPreservesData(t *testing.T) {
+	input := `{"extra":{"large":9007199254740993},"models":[{"slug":"alpha","supports_search_tool":false,"unknown":123456789012345678901234567890},{"slug":"alpha-extra","supports_search_tool":false},{"slug":"beta","nested":[1,2]}]}`
+	var out bytes.Buffer
+	if err := runWithInput([]string{"catalog", "alpha", "beta"}, strings.NewReader(input), &out, func() (bool, error) { t.Fatal("inspected processes"); return false, nil }); err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		Extra  json.RawMessage              `json:"extra"`
+		Models []map[string]json.RawMessage `json:"models"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if string(got.Extra) != `{"large":9007199254740993}` || len(got.Models) != 3 || string(got.Models[0]["unknown"]) != `123456789012345678901234567890` {
+		t.Fatal(out.String())
+	}
+	for i, want := range []string{"true", "false", "true"} {
+		if string(got.Models[i]["supports_search_tool"]) != want {
+			t.Fatal(out.String())
+		}
+	}
+}
+
+func TestCatalogRejectsInvalidInputWithoutOutput(t *testing.T) {
+	cases := []struct {
+		args  []string
+		input string
+	}{
+		{[]string{"catalog"}, `{"models":[{"slug":"a"}]}`},
+		{[]string{"catalog", ""}, `{"models":[{"slug":"a"}]}`},
+		{[]string{"catalog", "a", "a"}, `{"models":[{"slug":"a"}]}`},
+		{[]string{"catalog", "a"}, `{"models":[{"slug":"a"},{"slug":"a"}]}`},
+		{[]string{"catalog", "a"}, `{"models":[{"slug":""}]}`},
+		{[]string{"catalog", "a"}, `{"models":[{"slug":"bad slug"}]}`},
+		{[]string{"catalog", "a b"}, `{"models":[{"slug":"a"}]}`},
+		{[]string{"catalog", "a"}, `{"models":null}`},
+		{[]string{"catalog", "a"}, `{"models":[{}]}`},
+		{[]string{"catalog", "a"}, `{"models":[]}`},
+		{[]string{"catalog", "a"}, `{"models":[{"slug":"b"}]}`},
+		{[]string{"catalog", "a"}, `{"models":[`},
+		{[]string{"catalog", "a"}, `{"models":[{"slug":"a"}]} {}`},
+	}
+	for _, tc := range cases {
+		var out bytes.Buffer
+		if err := runWithInput(tc.args, strings.NewReader(tc.input), &out, running); err == nil || out.Len() != 0 {
+			t.Fatalf("args %v input %s produced %q, err %v", tc.args, tc.input, out.String(), err)
+		}
+	}
+}

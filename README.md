@@ -20,6 +20,24 @@ install -m 755 ./cpm "$HOME/.local/bin/cpm"
 
 Check that the directory is on your PATH and that the destination is available before installing. Upgrade by repeating these steps with the new release version. Remove the installed executable to uninstall. Your profiles, selected configuration and history stay in place.
 
+## Prepare a catalog for one launch
+
+`cpm catalog MODEL [MODEL ...]` reads a Codex model catalog JSON object from standard input and writes a catalog to standard output. It enables `supports_search_tool` only for entries whose slug exactly matches a supplied model. Other fields, numeric values and model order are retained. The command does not edit Codex configuration, switch providers, access the network or write files.
+
+For a fresh catalog on each CLI launch, set `MODEL_A` and `MODEL_B` to the exact slugs you want to enable, then run this in a shell that supports `pipefail`:
+
+```sh
+(
+  set -o pipefail
+  catalog_file=$(mktemp "${TMPDIR:-/tmp}/cpm-catalog.XXXXXX") || exit 1
+  trap 'rm -f "$catalog_file"' EXIT
+  codex debug models | cpm catalog "$MODEL_A" "$MODEL_B" > "$catalog_file" || exit 1
+  codex -c "model_catalog_json=\"$catalog_file\"" -m "$MODEL_A"
+)
+```
+
+The temporary catalog applies to that launch only and is removed when it ends. An invalid or empty catalog, invalid or duplicate slugs, or no matching model causes a nonzero exit and no catalog output. At least one requested slug must match. Additional requested slugs may be absent from the catalog. This opt-in override declares tool-search support. It does not establish that the model or provider can use the tool protocol correctly.
+
 ## Switch providers
 
 Start with an initialized Codex home (`~/.codex` or an absolute `CODEX_HOME`). Configure your providers in Codex first. Use `openai` for the built-in provider or the exact ID of a table such as `[model_providers.sws]`. Make sure the destination supports the models you use. CPM never substitutes models or tests connectivity.
