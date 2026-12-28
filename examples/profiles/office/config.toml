@@ -1,9 +1,0 @@
-model_provider = "office"
-model_catalog_json = "models.json"
-model = "example-model"
-
-[model_providers.office]
-name = "Office"
-base_url = "https://gateway.example.org/v1"
-env_key = "OFFICE_API_KEY"
-wire_api = "responses"

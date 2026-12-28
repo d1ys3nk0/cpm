@@ -68,13 +68,13 @@ func TestApplyAndGuardedRollback(t *testing.T) {
 	if err := os.WriteFile(rollout, []byte("old header\nbody\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	changes := history.Changes{Files: []history.File{{Path: rollout, Before: []byte("old header\n"), After: []byte("new header\n")}}, Rows: []history.Row{{Table: "threads", Keys: []any{"one"}, Before: []any{"old", "model"}, After: []any{"new", "model"}}}}
+	changes := history.Changes{Files: []history.File{{Path: rollout, Before: []byte("old header\n"), After: []byte("new header\n")}}, Rows: []history.Row{{Table: "threads", Keys: []any{"one"}, Before: []any{"old"}, After: []any{"new"}}}}
 	db, closeDB, err := Open(root, true)
 	if err != nil {
 		t.Fatal(err)
 	}
 	count := 0
-	err = Apply(root, state, db, changes, []byte("old config"), []byte("new config"), nil, []byte("new state"), func() error {
+	err = Apply(root, state, db, changes, []byte("old config"), []byte("new config"), func() error {
 		count++
 		if count == 2 {
 			return errors.New("runtime restarted")
@@ -103,7 +103,7 @@ func TestApplyAndGuardedRollback(t *testing.T) {
 	if err = db.QueryRowContext(context.Background(), "SELECT model_provider FROM threads WHERE id='one'").Scan(&provider); err != nil || provider != "old" {
 		t.Fatalf("provider %q, %v", provider, err)
 	}
-	if err = Apply(root, state, db, changes, []byte("old config"), []byte("new config"), nil, []byte("new state"), nil); err != nil {
+	if err = Apply(root, state, db, changes, []byte("old config"), []byte("new config"), nil); err != nil {
 		t.Fatal(err)
 	}
 	entries, err := os.ReadDir(filepath.Join(state, "backups"))
@@ -148,7 +148,7 @@ func TestInterruptedRecovery(t *testing.T) {
 		}
 		defer closeDB()
 		calls := 0
-		err = Apply(root, state, db, history.Changes{Files: []history.File{{Path: filepath.Join(root, "rollout.jsonl.zst"), Before: []byte("old\n"), After: []byte("new\n")}}, Rows: []history.Row{{Table: "h.thread_turns", Keys: []any{"one", "turn"}, Before: []any{int64(10), int64(20)}, After: []any{int64(14), int64(24)}}}}, []byte("old config"), []byte("new config"), nil, []byte("state"), func() error {
+		err = Apply(root, state, db, history.Changes{Files: []history.File{{Path: filepath.Join(root, "rollout.jsonl.zst"), Before: []byte("old\n"), After: []byte("new\n")}}, Rows: []history.Row{{Table: "h.thread_turns", Keys: []any{"one", "turn"}, Before: []any{int64(10), int64(20)}, After: []any{int64(14), int64(24)}}}}, []byte("old config"), []byte("new config"), func() error {
 			calls++
 			if calls == 2 {
 				os.Exit(17)
@@ -227,8 +227,8 @@ func TestInterruptedRecovery(t *testing.T) {
 		t.Fatal("recovery overwrote a subsequent edit")
 	}
 	closeDB()
-	if _, err = os.Stat(filepath.Join(state, "state.json")); err != nil {
-		t.Fatal("recovery partially restored files", err)
+	if _, err = os.Stat(filepath.Join(state, pendingName)); err != nil {
+		t.Fatal("lost recovery journal", err)
 	}
 	if err = os.WriteFile(config, []byte("new config"), 0600); err != nil {
 		t.Fatal(err)
@@ -265,7 +265,7 @@ func TestInsufficientSpaceStopsBeforeChanges(t *testing.T) {
 	original := availableSpace
 	availableSpace = func(string) (uint64, error) { return 1, nil }
 	defer func() { availableSpace = original }()
-	if err := Apply(root, state, nil, history.Changes{}, nil, nil, nil, nil, nil); err == nil {
+	if err := Apply(root, state, nil, history.Changes{}, nil, nil, nil); err == nil {
 		t.Fatal("insufficient space accepted")
 	}
 	if _, err := os.Stat(filepath.Join(state, pendingName)); !os.IsNotExist(err) {
@@ -284,10 +284,10 @@ func TestRejectsUnsafeDatabaseAndState(t *testing.T) {
 	if _, _, err := Open(root, true); err == nil {
 		t.Fatal("symlinked database accepted")
 	}
-	if err := os.Symlink(target, filepath.Join(state, "state.json")); err != nil {
+	if err := os.Symlink(target, filepath.Join(state, pendingName)); err != nil {
 		t.Fatal(err)
 	}
 	if err := Recover(root, state, nil); err == nil {
-		t.Fatal("symlinked state accepted")
+		t.Fatal("symlinked journal accepted")
 	}
 }

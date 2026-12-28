@@ -25,11 +25,10 @@ type Summary struct {
 }
 type Changes struct {
 	Summary
-	Affected      int    `json:"affected"`
-	References    int    `json:"references"`
-	Substitutions int    `json:"substitutions"`
-	Files         []File `json:"-"`
-	Rows          []Row  `json:"-"`
+	Affected   int    `json:"affected"`
+	References int    `json:"references"`
+	Files      []File `json:"-"`
+	Rows       []Row  `json:"-"`
 }
 type File struct {
 	Path          string
@@ -40,8 +39,8 @@ type Row struct {
 	Keys, Before, After []any
 }
 type thread struct {
-	path            string
-	provider, model sql.NullString
+	path     string
+	provider sql.NullString
 }
 type record struct {
 	base, path string
@@ -55,7 +54,7 @@ type record struct {
 var filenameID = regexp.MustCompile(`([a-f0-9-]{36})(?:_([a-f0-9-]{36}))?\.jsonl$`)
 var offsetPattern = regexp.MustCompile(`("end_byte_offset"\s*:\s*)[0-9]+`)
 
-func conversations(root string, db *sql.Conn) (map[string]thread, Summary, error) {
+func conversations(db *sql.Conn) (map[string]thread, Summary, error) {
 	ctx := context.Background()
 	var s Summary
 	var total int
@@ -65,7 +64,7 @@ func conversations(root string, db *sql.Conn) (map[string]thread, Summary, error
 	if err := db.QueryRowContext(ctx, `select count(*) from threads where archived<>0`).Scan(&s.Archived); err != nil {
 		return nil, s, err
 	}
-	rows, err := db.QueryContext(ctx, `select id, rollout_path, model_provider, model from threads where archived=0 and source in ('vscode','cli') and attached_thread_parent_id is null and trim(preview)<>''`)
+	rows, err := db.QueryContext(ctx, `select id, rollout_path, model_provider from threads where archived=0 and source in ('vscode','cli') and attached_thread_parent_id is null and trim(preview)<>''`)
 	if err != nil {
 		return nil, s, err
 	}
@@ -75,7 +74,7 @@ func conversations(root string, db *sql.Conn) (map[string]thread, Summary, error
 		var id string
 		var p sql.NullString
 		var t thread
-		if err = rows.Scan(&id, &p, &t.provider, &t.model); err != nil {
+		if err = rows.Scan(&id, &p, &t.provider); err != nil {
 			return nil, s, err
 		}
 		t.path = p.String
@@ -93,10 +92,6 @@ func conversations(root string, db *sql.Conn) (map[string]thread, Summary, error
 	return out, s, nil
 }
 func isFile(p string) bool { x, e := os.Stat(p); return e == nil && x.Mode().IsRegular() }
-func Stats(root string, db *sql.Conn) (Summary, error) {
-	_, s, e := conversations(root, db)
-	return s, e
-}
 func safe(root, p string) error {
 	info, e := os.Lstat(p)
 	if e != nil {
@@ -222,9 +217,9 @@ func walk(root string, visit func(string) error) error {
 		return visit(p)
 	})
 }
-func Plan(root string, db *sql.Conn, provider, model string, models map[string]bool) (Changes, error) {
+func Plan(root string, db *sql.Conn, provider string) (Changes, error) {
 	var out Changes
-	threads, s, e := conversations(root, db)
+	threads, s, e := conversations(db)
 	out.Summary = s
 	if e != nil {
 		return out, e
@@ -451,20 +446,12 @@ func Plan(root string, db *sql.Conn, provider, model string, models map[string]b
 		if !selected[filepath.Clean(t.path)] && !selected[filepath.Clean(t.path)+".zst"] {
 			return out, fmt.Errorf("unindexed rollout for %s", id)
 		}
-		var oldProvider, oldModel any
+		var oldProvider any
 		if t.provider.Valid {
 			oldProvider = t.provider.String
 		}
-		if t.model.Valid {
-			oldModel = t.model.String
-		}
-		target := oldModel
-		if t.model.Valid && t.model.String != "" && !models[t.model.String] && t.model.String != "codex-auto-review" {
-			target = model
-			out.Substitutions++
-		}
-		if oldProvider != provider || oldModel != target {
-			out.Rows = append(out.Rows, Row{"threads", []any{id}, []any{oldProvider, oldModel}, []any{provider, target}})
+		if oldProvider != provider {
+			out.Rows = append(out.Rows, Row{"threads", []any{id}, []any{oldProvider}, []any{provider}})
 			affected[id] = true
 		}
 	}

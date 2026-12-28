@@ -97,7 +97,7 @@ func Open(root string, write bool) (*sql.Conn, func(), error) {
 }
 
 var tables = map[string]struct{ keys, cols []string }{
-	"threads":                           {[]string{"id"}, []string{"model_provider", "model"}},
+	"threads":                           {[]string{"id"}, []string{"model_provider"}},
 	"h.thread_turns":                    {[]string{"thread_id", "turn_id"}, []string{"rollout_byte_offset", "rollout_end_byte_offset"}},
 	"h.thread_history_projection_state": {[]string{"thread_id"}, []string{"next_rollout_byte_offset", "items_revision_byte_offset"}},
 }
@@ -131,6 +131,10 @@ func normalizeRows(rs []history.Row) error {
 func rows(db *sql.Conn, rs []history.Row, reverse bool) error {
 	for _, r := range rs {
 		spec, ok := tables[r.Table]
+		// Pre-0.2 journals also recorded the model. Only rollback may restore it.
+		if reverse && r.Table == "threads" && len(r.Before) == 2 {
+			spec.cols = []string{"model_provider", "model"}
+		}
 		if !ok || len(r.Keys) != len(spec.keys) || len(r.Before) != len(spec.cols) || len(r.After) != len(spec.cols) {
 			return fmt.Errorf("invalid database change for %s", r.Table)
 		}
@@ -270,13 +274,6 @@ func Recover(root, stateDir string, db *sql.Conn) error {
 	} else if !os.IsNotExist(e) {
 		return e
 	}
-	stateInfo, stateErr := os.Lstat(filepath.Join(stateDir, "state.json"))
-	if stateErr != nil && !os.IsNotExist(stateErr) {
-		return stateErr
-	}
-	if stateErr == nil && !stateInfo.Mode().IsRegular() {
-		return errors.New("unsafe state.json")
-	}
 	pending := filepath.Join(stateDir, pendingName)
 	pendingInfo, e := os.Lstat(pending)
 	if os.IsNotExist(e) {
@@ -401,7 +398,7 @@ var availableSpace = func(path string) (uint64, error) {
 	return uint64(fs.Bavail) * uint64(fs.Bsize), nil
 }
 
-func Apply(root, stateDir string, db *sql.Conn, changes history.Changes, configBefore, configAfter, stateBefore, stateAfter []byte, guard func() error) (err error) {
+func Apply(root, stateDir string, db *sql.Conn, changes history.Changes, configBefore, configAfter []byte, guard func() error) (err error) {
 	if _, e := os.Lstat(filepath.Join(stateDir, pendingName)); e == nil {
 		return errors.New("pending switch requires recovery")
 	} else if !os.IsNotExist(e) {
@@ -558,9 +555,6 @@ func Apply(root, stateDir string, db *sql.Conn, changes history.Changes, configB
 		}
 	}
 	if err = stage(filepath.Join(root, "config.toml"), configBefore, configAfter, false); err != nil {
-		return err
-	}
-	if err = stage(filepath.Join(stateDir, "state.json"), stateBefore, stateAfter, false); err != nil {
 		return err
 	}
 	if err = saveJSON(filepath.Join(dir, "manifest.json"), j); err != nil {

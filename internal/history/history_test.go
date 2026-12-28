@@ -41,14 +41,14 @@ func TestPlanEligibleConversation(t *testing.T) {
 	if _, err = c.ExecContext(context.Background(), `insert into threads values(?,?,?, ?,0,'cli',NULL,'hello')`, "12345678-1234-1234-1234-123456789abc", p, "old", "unknown"); err != nil {
 		t.Fatal(err)
 	}
-	got, err := Plan(root, c, "new", "target", map[string]bool{"target": true})
+	got, err := Plan(root, c, "new")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Eligible != 1 || got.Affected != 1 || got.Substitutions != 1 || len(got.Files) != 1 || len(got.Rows) != 1 {
+	if got.Eligible != 1 || got.Affected != 1 || len(got.Files) != 1 || len(got.Rows) != 1 {
 		t.Fatalf("unexpected plan: %+v", got)
 	}
-	if string(got.Rows[0].After[0].(string)) != "new" || got.Rows[0].After[1] != "target" {
+	if len(got.Rows[0].After) != 1 || got.Rows[0].After[0] != "new" {
 		t.Fatalf("unexpected row: %+v", got.Rows[0])
 	}
 }
@@ -87,7 +87,7 @@ func TestProtectedReferenceBlocksGrowingHeader(t *testing.T) {
 	if _, err = c.ExecContext(context.Background(), `insert into threads values(?,?,?, ?,0,'cli',NULL,'hello')`, id, p, "x", "model"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = Plan(root, c, "a-much-longer-provider", "model", map[string]bool{"model": true}); err == nil {
+	if _, err = Plan(root, c, "a-much-longer-provider"); err == nil {
 		t.Fatal("expected protected history error")
 	}
 }
@@ -102,7 +102,7 @@ func TestPlanRejectsMissingProjectionSchemaWithoutChanges(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := Plan(t.TempDir(), c, "p", "m", nil); err == nil {
+	if _, err := Plan(t.TempDir(), c, "p"); err == nil {
 		t.Fatal("expected schema error")
 	}
 }
@@ -130,7 +130,7 @@ func TestPlanRejectsMalformedHeaderAndOffset(t *testing.T) {
 			if _, err := c.ExecContext(context.Background(), `insert into threads values('id',?,'p','m',0,'cli',NULL,'hi')`, p); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := Plan(root, c, "p", "m", nil); err == nil {
+			if _, err := Plan(root, c, "p"); err == nil {
 				t.Fatal("expected invalid header error")
 			}
 		})
@@ -188,11 +188,11 @@ func TestPlanCompressedTransitiveLegacyAndEligibility(t *testing.T) {
 	if _, err = c.ExecContext(context.Background(), `insert into h.thread_history_projection_state values(?,?,?)`, id, int64(100), nil); err != nil {
 		t.Fatal(err)
 	}
-	got, err := Plan(root, c, "provider-that-is-much-longer", "new", map[string]bool{"new": true})
+	got, err := Plan(root, c, "provider-that-is-much-longer")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Eligible != 1 || got.Excluded != 3 || got.Missing != 1 || got.Archived != 1 || got.References != 2 || got.Substitutions != 1 {
+	if got.Eligible != 1 || got.Excluded != 3 || got.Missing != 1 || got.Archived != 1 || got.References != 2 {
 		t.Fatalf("unexpected summary %+v", got)
 	}
 	if len(got.Files) != 3 {
@@ -286,7 +286,7 @@ func TestPlanUsesSegmentOffsets(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	got, err := Plan(root, conn, "xxxx", "m", map[string]bool{"m": true})
+	got, err := Plan(root, conn, "xxxx")
 	if err != nil {
 		t.Fatal(err)
 	}

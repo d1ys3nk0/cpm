@@ -1,3 +1,0 @@
-model_provider = "openai"
-model_catalog_json = "models.json"
-model = "example-model"
