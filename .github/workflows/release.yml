@@ -25,11 +25,11 @@ jobs:
   check:
     needs: validate-tag
     uses: ./.github/workflows/check.yml
-  publish:
+  build-and-test:
     needs: [validate-tag, check]
+    # cgo cross-compilation and native acceptance require a hosted Mac.
     runs-on: macos-latest
-    permissions:
-      contents: write
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -43,26 +43,45 @@ jobs:
         with:
           distribution: goreleaser
           version: v2.18.2
-          args: release --clean
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-  verify-release:
-    needs: publish
-    runs-on: macos-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          persist-credentials: false
-      - name: Download published archives
-        run: |
-          mkdir -p dist
-          base="https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME"
-          for name in checksums.txt cpm_${GITHUB_REF_NAME#v}_darwin_{arm64,amd64}.tar.gz; do
-            curl --fail --location --retry 5 --retry-all-errors --output "dist/$name" "$base/$name"
-          done
-      - name: Verify published downloads
+          args: release --clean --skip=publish
+      - name: Test final archives on the disposable Mac
         env:
           EXPECTED_VERSION: ${{ github.ref_name }}
           EXPECTED_COMMIT: ${{ github.sha }}
         run: bash scripts/accept.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: release-archives
+          path: |
+            dist/cpm_*_darwin_*.tar.gz
+            dist/checksums.txt
+          if-no-files-found: error
+  publish:
+    needs: build-and-test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16
+        with:
+          name: release-archives
+          path: dist
+      - name: Verify tested artifacts and publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cd dist
+          sha256sum -c checksums.txt
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "$GITHUB_REF_NAME" --notes 'See README.md for installation and checksum verification.' \
+            checksums.txt "cpm_${GITHUB_REF_NAME#v}_darwin_arm64.tar.gz" "cpm_${GITHUB_REF_NAME#v}_darwin_amd64.tar.gz"
+      - name: Verify published downloads against the tested digests
+        run: |
+          mkdir downloaded
+          base="https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME"
+          for name in checksums.txt "cpm_${GITHUB_REF_NAME#v}_darwin_arm64.tar.gz" "cpm_${GITHUB_REF_NAME#v}_darwin_amd64.tar.gz"; do
+            curl --fail --location --retry 5 --retry-all-errors --output "downloaded/$name" "$base/$name"
+          done
+          cmp dist/checksums.txt downloaded/checksums.txt
+          cd downloaded
+          sha256sum -c ../dist/checksums.txt
