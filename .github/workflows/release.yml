@@ -73,7 +73,7 @@ jobs:
           cd dist
           sha256sum -c checksums.txt
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "$GITHUB_REF_NAME" --notes 'See README.md for installation and checksum verification.' \
+            --title "$GITHUB_REF_NAME" --notes '' \
             checksums.txt "cpm_${GITHUB_REF_NAME#v}_darwin_arm64.tar.gz" "cpm_${GITHUB_REF_NAME#v}_darwin_amd64.tar.gz"
       - name: Verify published downloads against the tested digests
         run: |
